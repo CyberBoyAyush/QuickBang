@@ -1,138 +1,105 @@
 import { bangs } from "../bang";
-import "./global.css";
 import { inject } from "@vercel/analytics";
 
-// Define type for search engines
-interface SearchEngine {
-  shortcut: string; 
+export interface SearchEngine {
+  shortcut: string;
   domain: string;
   searchUrl: string;
 }
 
-// Avoid circular dependency - import webui functions only when needed
-let webuiFunctions: any = null;
-
-const getWebUIFunctions = async () => {
-  if (!webuiFunctions) {
-    const webui = await import('./webui');
-    webuiFunctions = webui;
+function validEngine(engine: Partial<SearchEngine> | null): engine is SearchEngine {
+  if (typeof engine?.shortcut !== "string" || typeof engine.domain !== "string" ||
+      typeof engine.searchUrl !== "string" || !/^https?:\/\//i.test(engine.searchUrl)) return false;
+  try {
+    return Boolean(new URL(engine.searchUrl).hostname);
+  } catch {
+    return false;
   }
-  return webuiFunctions;
-};
+}
 
-// Custom bang manager (moved from webui to avoid circular dependency)
 const customBangManager = {
   getCustomBangs: (): SearchEngine[] => {
     try {
       const saved = localStorage.getItem("custom-bangs");
-      return saved ? JSON.parse(saved) : [];
+      const entries: unknown = saved ? JSON.parse(saved) : [];
+      return Array.isArray(entries) ? entries.filter(validEngine) : [];
     } catch (error) {
       console.error("Failed to load custom bangs:", error);
       return [];
     }
   },
 
-  saveCustomBangs: (bangs: SearchEngine[]): void => {
+  saveCustomBangs: (bangs: SearchEngine[]): boolean => {
     try {
       localStorage.setItem("custom-bangs", JSON.stringify(bangs));
-      sessionStorage.setItem('refresh-bangs-cache', 'true');
-      buildSearchEngineMap(); // Refresh immediately
-      window.dispatchEvent(new Event('storage'));
+      buildSearchEngineMap();
+      return true;
     } catch (error) {
       console.error("Failed to save custom bangs:", error);
+      return false;
     }
   }
 };
 
-// Create a map for O(1) search engine lookup
 const searchEngineMap = new Map<string, SearchEngine>();
 
-// Function to build the search engine map
 const buildSearchEngineMap = () => {
   searchEngineMap.clear();
-  
-  // First add standard bangs
+
   bangs.forEach(engine => {
-    searchEngineMap.set(engine.t, { 
-      shortcut: engine.t, 
-      domain: engine.d, 
-      searchUrl: engine.u 
+    searchEngineMap.set(engine.t, {
+      shortcut: engine.t,
+      domain: engine.d,
+      searchUrl: engine.u
     });
   });
-  
-  // Then override with custom bangs
+
   const userDefinedEngines = customBangManager.getCustomBangs();
   userDefinedEngines.forEach(engine => {
     searchEngineMap.set(engine.shortcut, engine);
   });
 };
 
-// Initialize the engine map
 buildSearchEngineMap();
 
-// Create a function to update the fallback engine
-const updateFallbackEngine = () => {
-  const engineKey = localStorage.getItem("default-bang") ?? "brave";
-  return searchEngineMap.get(engineKey);
-};
-
-// Initialize with current default
-let fallbackEngine = updateFallbackEngine();
-
-// Function to get search engine (with proper fallback handling)
-const getSearchEngine = (engineKey?: string) => {
-  if (!engineKey) return fallbackEngine;
-  return searchEngineMap.get(engineKey) || fallbackEngine;
-};
-
-// Add window event listener for storage changes
-window.addEventListener('storage', (event) => {
-  if (event.key === 'custom-bangs') {
-    buildSearchEngineMap();
+function getCurrentDefaultEngine(): string {
+  try {
+    const key = localStorage.getItem("default-bang");
+    if (key && searchEngineMap.has(key)) return key;
+  } catch {
+    // Private browsing may disable site storage.
   }
-  
-  if (event.key === 'default-bang') {
-    fallbackEngine = updateFallbackEngine();
+  return "brave";
+}
+
+function setDefaultEngine(key: string): boolean {
+  if (!searchEngineMap.has(key)) return false;
+  try {
+    localStorage.setItem("default-bang", key);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+window.addEventListener("storage", event => {
+  if (event.key === "custom-bangs" || event.key === null) buildSearchEngineMap();
 });
 
-// Check for refresh cache flag
-const checkRefreshCacheFlag = () => {
-  const refreshCacheFlag = sessionStorage.getItem('refresh-bangs-cache');
-  if (refreshCacheFlag) {
-    sessionStorage.removeItem('refresh-bangs-cache');
-    sessionStorage.setItem('custom-bang-updated', 'true');
-    buildSearchEngineMap();
-  }
-};
-
 function constructRedirectUrl() {
-  checkRefreshCacheFlag();
-  
   const currentUrl = new URL(window.location.href);
-  
-  // Check for UI page parameters first
-  const page = currentUrl.searchParams.get('page');
-  if (page) {
-    handleUIRouting();
-    return null;
-  }
-  
   const searchQuery = currentUrl.searchParams.get("q")?.trim() ?? "";
-  if (!searchQuery) {
+  if (currentUrl.searchParams.get("page") || !searchQuery) {
     handleUIRouting();
     return null;
   }
 
-  // Detect search engine triggers (! or :)
-  const triggerPattern = searchQuery.match(/([!:])(\S+)/i);
-  
-  // O(1) lookup with proper fallback
-  const engineKeyword = triggerPattern?.[2]?.toLowerCase();
-  const targetEngine = getSearchEngine(engineKeyword);
-
-  // Extract actual search terms by removing the trigger
-  const searchTerms = searchQuery.replace(/([!:])\S+\s*/i, "").trim();
+  // A bang is a token, so URLs, times and site: filters stay intact.
+  const trigger = /(?:^|\s)[!:](\S+)/;
+  const keyword = searchQuery.match(trigger)?.[1].toLowerCase();
+  const targetEngine = (keyword ? searchEngineMap.get(keyword) : undefined)
+    ?? searchEngineMap.get(getCurrentDefaultEngine());
+  const searchTerms = searchQuery.replace(trigger, "").trim();
 
   // Navigate to domain if no search terms provided
   if (searchTerms === "")
@@ -147,10 +114,9 @@ function constructRedirectUrl() {
   return finalUrl || null;
 }
 
-// Handle UI routing without circular dependency
 async function handleUIRouting() {
   try {
-    const webui = await getWebUIFunctions();
+    const webui = await import("./webui");
     webui.handleRouting();
   } catch (error) {
     console.error("Error loading webui:", error);
@@ -178,43 +144,30 @@ function executeRedirection() {
   window.location.replace(redirectUrl);
 }
 
-// Check if we need to apply settings changes immediately
 const applySettingsChanges = () => {
   const urlParams = new URLSearchParams(window.location.search);
-  
-  // Handle setting default engine via URL parameter
-  const setDefaultEngine = urlParams.get('set-default');
-  if (setDefaultEngine) {
-    localStorage.setItem('default-bang', setDefaultEngine);
-    fallbackEngine = updateFallbackEngine();
-    sessionStorage.setItem('default-engine-changed', 'true');
-    
-    urlParams.delete('set-default');
-    const newUrl = window.location.pathname + (urlParams.toString() ? `?${urlParams.toString()}` : '');
+  const requested = urlParams.get("set-default");
+  if (requested) {
+    if (setDefaultEngine(requested)) {
+      try {
+        sessionStorage.setItem("default-engine-changed", "true");
+      } catch {
+        // The success notice is optional.
+      }
+    }
+    urlParams.delete("set-default");
+    const newUrl = window.location.pathname + (urlParams.toString() ? `?${urlParams.toString()}` : "");
     window.location.replace(newUrl);
     return;
   }
-  
-  // Check for page routing before redirection
-  const page = urlParams.get('page');
-  if (page) {
-    handleUIRouting();
-    return;
-  }
-  
   executeRedirection();
 };
 
-// Export functions for webui
 export const mainFunctions = {
-  refreshEngines: buildSearchEngineMap,
-  getCurrentDefaultEngine: () => localStorage.getItem('default-bang') || 'brave',
+  getCurrentDefaultEngine,
+  setDefaultEngine,
   customBangManager
 };
-
-// Make functions available globally
-// @ts-ignore
-window.mainFunctions = mainFunctions;
 
 // Start the application
 inject(); // Initialize Vercel Analytics
